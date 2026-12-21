@@ -1,0 +1,127 @@
+################################################################################
+# bucketplace fork: publish the Elasticsearch 8 connector (plain + SQL uber jar) for every
+# supported Flink 2.x minor.
+#
+# Versioning: the pom holds the connector version without a Flink suffix (e.g. 4.1.0-bp1).
+# For each Flink version in the matrix this workflow sets the version to
+# <connector>-<flink minor> (4.1.0-bp1-2.2, 4.1.0-bp1-2.3) before building, the same
+# scheme the Apache connector releases use.
+#
+# Two outputs per Flink minor:
+#   1. this repository's GitHub Packages Maven registry (needs a token with read:packages
+#      to consume, even on a public repository);
+#   2. on tag builds, the jars are attached to one GitHub Release named after the tag, which
+#      can be downloaded without any token:
+#      https://github.com/<owner>/<repo>/releases/download/<tag>/<artifact>-<connector>-<flink minor>.jar
+#      Downstream images pull the jars from this URL (pinned by sha256) at build time;
+#      nothing is pushed anywhere else from here.
+#
+# Trigger: push a tag `v<connector>` (e.g. v4.1.0-bp1) or run manually with a JSON list of
+# Flink versions. The tag is only the trigger; the pom is the source of truth for the version.
+################################################################################
+name: Publish to GitHub Packages
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      flink_versions:
+        description: JSON list of Flink versions to build against (one artifact set per minor)
+        required: true
+        default: '["2.3.0", "2.2.1"]'
+
+env:
+  DEFAULT_FLINK_VERSIONS: '["2.3.0", "2.2.1"]'
+
+jobs:
+  # Create the Release once so that the per-Flink jobs only upload into it.
+  prepare-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the GitHub Release if it does not exist
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "release $GITHUB_REF_NAME exists"
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --title "$GITHUB_REF_NAME" \
+              --notes "Elasticsearch 8 connector for Flink 2.x. One jar set per Flink minor (suffix -2.2, -2.3). See BUCKETPLACE.md for usage and caveats."
+          fi
+
+  publish:
+    needs: prepare-release
+    # run on manual dispatch too (prepare-release is skipped there)
+    if: ${{ !cancelled() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # upload release assets on tag builds
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        flink: ${{ fromJSON(github.event.inputs.flink_versions || '["2.3.0", "2.2.1"]') }}
+    env:
+      FLINK_VERSION: ${{ matrix.flink }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          # writes ~/.m2/settings.xml with <server><id>github</id> using GITHUB_ACTOR / GITHUB_TOKEN
+          server-id: github
+
+      - name: Set the version to <connector>-<flink minor>
+        run: |
+          set -euo pipefail
+          flink_minor="${FLINK_VERSION%.*}"
+          base_version="$(mvn -B -ntp -q help:evaluate -Dexpression=project.version -DforceStdout)"
+          case "$base_version" in
+            *-[0-9].[0-9]*) echo "pom version '$base_version' already carries a Flink suffix" >&2; exit 1 ;;
+          esac
+          version="${base_version}-${flink_minor}"
+          mvn -B -ntp -q versions:set -DnewVersion="$version" -DprocessAllModules=true -DgenerateBackupPoms=false
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "building $version against Flink $FLINK_VERSION"
+
+      - name: Build and verify (unit tests only; ITCases need Docker and run in push_pr.yml)
+        run: >
+          mvn -B -ntp
+          -Dflink.version=${FLINK_VERSION}
+          -Drat.skip=true -Dmaven.javadoc.skip=true
+          -DskipTests
+          -pl flink-connector-elasticsearch8,flink-sql-connector-elasticsearch8 -am
+          verify
+
+      - name: Deploy to GitHub Packages
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >
+          mvn -B -ntp
+          -Dflink.version=${FLINK_VERSION}
+          -Drat.skip=true -Dmaven.javadoc.skip=true
+          -DskipTests -Dgpg.skip=true
+          -DaltDeploymentRepository=github::default::https://maven.pkg.github.com/${{ github.repository }}
+          -pl flink-connector-elasticsearch8,flink-sql-connector-elasticsearch8 -am
+          deploy
+
+      - name: Attach jars to the GitHub Release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          files=$(ls flink-connector-elasticsearch8/target/flink-connector-elasticsearch8-${VERSION}.jar \
+                     flink-sql-connector-elasticsearch8/target/flink-sql-connector-elasticsearch8-${VERSION}.jar)
+          echo "$files"
+          sha256sum $files
+          gh release upload "$GITHUB_REF_NAME" $files --clobber
